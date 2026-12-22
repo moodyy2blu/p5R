@@ -42,6 +42,9 @@ env:
   NDK_VERSION: 28.2.13676358
   BUILD_TOOLS: 35.0.0
   PLATFORM: android-35
+  # Version counting: set LAST_RUN to the number of the newest run shown in the Actions tab (the "#12" figure)
+  # before installing this workflow; the next build is then 1.0.3.
+  LAST_RUN: 0
 
 jobs:
   build:
@@ -74,7 +77,8 @@ jobs:
           if [ "$SOURCE_MODE" != "repo" ]; then
             # Only zips in the repo root whose listing has android/build_apk.sh count as project zips.
             while IFS= read -r z; do
-              if unzip -Z1 "$z" 2>/dev/null | grep -qE '(^|/)android/build_apk\.sh$'; then
+              list="$(unzip -Z1 "$z" || true)"   # no pipe into grep -q: with pipefail it reports a false miss
+              if grep -qE '(^|/)android/build_apk\.sh$' <<< "$list"; then
                 found_zip="$z"   # sorted order: the last (highest version / newest name) wins
               fi
             done < <(find . -maxdepth 1 -type f -iname '*.zip' | sort -V)
@@ -144,6 +148,19 @@ jobs:
           test -s "$out/libspirvharness.so" || { echo "::error::libspirvharness.so is empty"; exit 1; }
           chmod +x "$out/libspirvharness.so"
 
+      # versionCode goes up on every run; versionName continues from 1.0.2.
+      - name: Write version number
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          code=$((1000 + GITHUB_RUN_NUMBER))   # only has to keep rising
+          name="1.0.$((2 + GITHUB_RUN_NUMBER - LAST_RUN))"
+          m=games/p5r/AndroidManifest.xml
+          sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$code\"/; s/android:versionName=\"[^\"]*\"/android:versionName=\"$name\"/" "$m"
+          grep -E 'android:version(Code|Name)' "$m"
+          # the version shown on the launcher's About page
+          sed -i -E "s/\(v1\.0\.[0-9]+\)/(v$name)/g" games/p5r/java/io/github/p5rrecomp/{Launcher,Lang}.java
+          echo "APP_VERSION=$name" >> "$GITHUB_ENV"
+
       - name: Build P5R APK
         working-directory: ${{ env.SRC_DIR }}
         run: |
@@ -173,10 +190,9 @@ jobs:
         id: prep
         working-directory: ${{ env.SRC_DIR }}
         run: |
-          perf_tag="$(sed -n 's/.*kPerfBuildTag = "\([^"]*\)".*/\1/p' games/p5r/game.cpp | head -n 1)"
           sha="$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)"
           date_s="$(date +%Y%m%d)"
-          if [ -n "$perf_tag" ]; then base="p5r-v${perf_tag}-${date_s}-${sha}"; else base="p5r-${date_s}-${sha}"; fi
+          base="p5r-v${APP_VERSION}-${date_s}-${sha}"
           cp private/p5r/apk_nce/p5r.apk "$GITHUB_WORKSPACE/${base}.apk"
           ls -lh "$GITHUB_WORKSPACE/${base}.apk"
           echo "apk_name=${base}.apk" >> "$GITHUB_OUTPUT"
