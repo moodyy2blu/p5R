@@ -1,4 +1,5 @@
-name: Build Android APK
+name: P5R APK - Fix Lambda
+run-name: "P5R build #${{ github.run_number }} (${{ github.ref_name }})"
 
 # Builds the P5R APK (NCE, arm64-v8a, release).
 #  - Source can be the repo itself OR a project .zip committed in the repo root: the workflow looks inside the
@@ -160,6 +161,13 @@ jobs:
           # the version shown on the launcher's About page
           sed -i -E "s/\(v1\.0\.[0-9]+\)/(v$name)/g" games/p5r/java/io/github/p5rrecomp/{Launcher,Lang}.java
           echo "APP_VERSION=$name" >> "$GITHUB_ENV"
+
+      # android.jar has no LambdaMetafactory.metafactory, so javac also needs the lambda stubs.
+      - name: Fix Java lambda compile
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          sed -i 's|-bootclasspath "$jar"|-bootclasspath "$jar:$bt/core-lambda-stubs.jar"|' android/build_apk.sh
+          grep -n 'core-lambda-stubs' android/build_apk.sh
 
       - name: Build P5R APK
         working-directory: ${{ env.SRC_DIR }}
