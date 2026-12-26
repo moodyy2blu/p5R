@@ -1,4 +1,4 @@
-name: P5R APK - Fix Lambda
+name: P5R APK - Auto Version
 run-name: "P5R build #${{ github.run_number }} (${{ github.ref_name }})"
 
 # Builds the P5R APK (NCE, arm64-v8a, release).
@@ -33,8 +33,8 @@ on:
         default: main
 
 concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-apk
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -43,9 +43,10 @@ env:
   NDK_VERSION: 28.2.13676358
   BUILD_TOOLS: 35.0.0
   PLATFORM: android-35
-  # Version counting: set LAST_RUN to the number of the newest run shown in the Actions tab (the "#12" figure)
-  # before installing this workflow; the next build is then 1.0.3.
-  LAST_RUN: 0
+  # Version already released. The first successful build becomes 1.0.3, then 1.0.4, ...
+  BASE_PATCH: 2
+  # Fixed version name for a minor update, e.g. 1.0.7.2. Leave '' for the automatic 1.0.N.
+  VERSION_NAME: '1.0.7.2'
 
 jobs:
   build:
@@ -53,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
-      contents: write   # only used to publish a Release on tag pushes
+      contents: write   # version tags and Releases
     env:
       KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}   # empty unless you add the signing secrets
 
@@ -80,7 +81,8 @@ jobs:
             while IFS= read -r z; do
               list="$(unzip -Z1 "$z" || true)"   # no pipe into grep -q: with pipefail it reports a false miss
               if grep -qE '(^|/)android/build_apk\.sh$' <<< "$list"; then
-                found_zip="$z"   # sorted order: the last (highest version / newest name) wins
+                t="$(git log -1 --format=%ct -- "$z")"
+                if [ "${t:-0}" -ge "${newest:-0}" ]; then newest="${t:-0}"; found_zip="$z"; fi
               fi
             done < <(find . -maxdepth 1 -type f -iname '*.zip' | sort -V)
           fi
@@ -149,18 +151,28 @@ jobs:
           test -s "$out/libspirvharness.so" || { echo "::error::libspirvharness.so is empty"; exit 1; }
           chmod +x "$out/libspirvharness.so"
 
-      # versionCode goes up on every run; versionName continues from 1.0.2.
+      # Next version = highest build-1.0.N / v1.0.N tag + 1. A failed build does not use up a number.
       - name: Write version number
         working-directory: ${{ env.SRC_DIR }}
         run: |
-          code=$((1000 + GITHUB_RUN_NUMBER))   # only has to keep rising
-          name="1.0.$((2 + GITHUB_RUN_NUMBER - LAST_RUN))"
+          last="$(git -C "$GITHUB_WORKSPACE" tag -l 'build-1.0.*' 'v1.0.*' | sed -E 's/^(build-|v)1\.0\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+          [ "${last:-0}" -ge "$BASE_PATCH" ] || last=$BASE_PATCH
+          patch=$((last + 1))
+          if [[ "$GITHUB_REF" =~ ^refs/tags/v1\.0\.([0-9]+)$ ]]; then patch=${BASH_REMATCH[1]}; fi
+          name="${VERSION_NAME:-1.0.$patch}"
+          code=$((10000 + patch))
           m=games/p5r/AndroidManifest.xml
           sed -i -E "s/android:versionCode=\"[0-9]+\"/android:versionCode=\"$code\"/; s/android:versionName=\"[^\"]*\"/android:versionName=\"$name\"/" "$m"
           grep -E 'android:version(Code|Name)' "$m"
-          # the version shown on the launcher's About page
           sed -i -E "s/\(v1\.0\.[0-9]+\)/(v$name)/g" games/p5r/java/io/github/p5rrecomp/{Launcher,Lang}.java
           echo "APP_VERSION=$name" >> "$GITHUB_ENV"
+
+      # The app uses the precompiled .inc, so edited .frag/.vert files are ignored until it is rebuilt.
+      - name: Recompile present and touch overlay shaders
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          export PATH="$ANDROID_NDK_HOME/shader-tools/linux-x86_64:$PATH"
+          python3 tools/regen_present.py
 
       # android.jar has no LambdaMetafactory.metafactory, so javac also needs the lambda stubs.
       - name: Fix Java lambda compile
@@ -225,6 +237,13 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" "$APK" --title "$GITHUB_REF_NAME" --generate-notes
           fi
+
+      - name: Record version tag
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/build-$APP_VERSION" -f sha="$GITHUB_SHA" >/dev/null || echo "::warning::tag build-$APP_VERSION already exists"
 
       - name: Job summary
         run: |
